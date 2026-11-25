@@ -23,4 +23,4 @@ ENV APP_VERSION=${APP_VERSION}
 LABEL org.opencontainers.image.revision=${BUILD_SHA} \
       org.opencontainers.image.version=${APP_VERSION}
 EXPOSE 8788
-CMD ["gunicorn", "--bind=0.0.0.0:8788", "--workers=1", "--threads=4", "beets_mvp:create_app()"]
+CMD ["gunicorn", "--bind=0.0.0.0:8788", "--workers=1", "--threads=4", "beets_mvp.wsgi:app"]

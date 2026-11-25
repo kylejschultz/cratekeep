@@ -1,6 +1,6 @@
 import type { ReactElement } from "react";
 import { ToastProvider } from "./Toasts";
-import { cleanup, fireEvent, render as renderComponent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render as renderComponent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReviewModal } from "./ReviewModal";
 
@@ -464,4 +464,49 @@ it("shows complete and unknown coverage without inventing missing files", () => 
   view.unmount();
   render(<ReviewModal album={{id:9,album:"Unknown",candidates:[{id:10,album:"Unknown"}]}} source="inbox" onClose={() => {}} onComplete={() => {}}/>);
   expect(document.querySelector(".review-track-coverage")).toHaveTextContent("On disk / MusicBrainz— / —Track matches— / —");
+});
+
+
+it("keeps an unchanged Artist visible above a separate missing credit-tag addition", () => {
+  const album = { ...richAlbum, artist: "Fixture Artist", candidates: [{
+    ...richAlbum.candidates[0], artist: "Fixture Artist",
+    proposed_diff: { album_artist_credits: { from: [], to: ["Fixture Artist"] } },
+  }] };
+  render(<ReviewModal source="inbox" onClose={() => undefined} onComplete={() => undefined} album={album}/>);
+  const comparison = screen.getByRole("group", { name: "Artist comparison" });
+  expect(within(comparison).getAllByText("Fixture Artist")).toHaveLength(2);
+  expect(within(comparison).getByLabelText("Artist unchanged")).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "1 proposed change" })).toBeInTheDocument();
+  const summary = screen.getByText("Album artist credits", { selector: "summary" });
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  fireEvent.click(summary);
+  expect(screen.getByText("No separate credit tag")).toBeVisible();
+});
+
+it("shows the Artist comparison even when a candidate has no proposed changes", () => {
+  render(<ReviewModal source="inbox" onClose={() => undefined} onComplete={() => undefined}
+    album={{ ...richAlbum, candidates: [{ ...richAlbum.candidates[0], proposed_diff: {} }] }}/>);
+  expect(screen.getByRole("heading", { name: "No proposed changes" })).toBeInTheDocument();
+  expect(screen.getByRole("group", { name: "Artist comparison" })).toHaveTextContent("Artist");
+  expect(screen.queryByText("Album artist credits", { selector: "summary" })).not.toBeInTheDocument();
+});
+
+it("counts a changed primary Artist once and shows its original and proposed names", () => {
+  render(<ReviewModal source="inbox" onClose={() => undefined} onComplete={() => undefined}
+    album={{ ...richAlbum, candidates: [{ ...richAlbum.candidates[0], artist: "Corrected Artist",
+      proposed_diff: { artist: { from: "Artist", to: "Corrected Artist" } } }] }}/>);
+  const comparison = screen.getByRole("group", { name: "Artist comparison" });
+  expect(within(comparison).getByText("Artist", { selector: "span" })).toBeInTheDocument();
+  expect(within(comparison).getByText("Corrected Artist")).toBeInTheDocument();
+  expect(within(comparison).getByLabelText("Artist changed")).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "1 proposed change" })).toBeInTheDocument();
+});
+
+
+it.each([undefined, ""])("retains the current Artist when a candidate provides %s", artist => {
+  render(<ReviewModal source="inbox" onClose={() => undefined} onComplete={() => undefined}
+    album={{ ...richAlbum, candidates: [{ ...richAlbum.candidates[0], artist, proposed_diff: {} }] }}/>);
+  const comparison = screen.getByRole("group", { name: "Artist comparison" });
+  expect(within(comparison).getByText("Artist", { selector: "strong" })).toBeInTheDocument();
+  expect(within(comparison).queryByText("—")).not.toBeInTheDocument();
 });

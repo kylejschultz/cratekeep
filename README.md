@@ -82,7 +82,49 @@ Available in Unraid Community Applications.
 
 Open **http://localhost:8788**, or use your server's address. During setup, choose `/data/inbox` and `/data/library` for the example mounts. Add more Inbox folders in Settings.
 
-Use **Inbox** for downloads and **Library → Import existing files** for music already in your Library folder. Inbox imports copy files and tag the copies; Library Import leaves files in place. Choose a match, review the changes and import individually or in batches.
+The main **Library** page lists albums registered in Cratekeep. Choose the flow
+that matches where your files are now.
+
+### New downloads in Inbox
+
+1. Put the files in a configured Inbox folder. Open **Inbox** and click **Refresh**
+   to discover them immediately, or wait for the Inbox’s configured discovery.
+2. Select albums and choose **Match Selected**, or open an album to review its
+   suggestions. Choose the release that matches your copy, including its track
+   count and edition. You can enter a MusicBrainz release ID to find a specific
+   release, or choose **As Is** to keep the existing tags.
+3. Compare the proposed album and track metadata, then choose **Import to Library**
+   for that album or **Import selected** for a batch. Import copies the audio into
+   Library, writes the chosen tags to the copies and names them using your Beets
+   configuration. The Inbox originals remain available.
+4. Check the imported album in **Library**. Use **Remove imported** when you are
+   ready to delete its Inbox originals.
+
+### Music already in your Library folder
+
+1. Open **Library → Import existing files**. Use **Refresh** to scan the configured
+   Library path and watch **Activity** for progress.
+2. Review the discovered albums. Match them against MusicBrainz, enter a release
+   ID, or choose **As Is** to keep existing tags, then import the reviewed albums.
+3. This registers the existing files in Cratekeep, applying the tags you confirmed
+   while preserving their current locations. The albums now appear in **Library**.
+   To organize their paths afterward, open the album’s **Edit metadata → File
+   location**, choose **Use Beets naming**, then review and save the moves.
+
+### Matching, tags and file names
+
+Matching retrieves suggestions for review. Scanning and matching leave audio tags
+and file locations unchanged. The match score measures similarity to the current
+tags and tracks; check the release and track comparison before accepting it.
+Keeping existing tags is available when you want to register an album as it is.
+
+Tags and paths are separate. Inbox import uses the chosen metadata and the
+`paths:` rules in your Beets configuration to name the Library copies. The default
+layout is `$albumartist/$album/$track $title`. Library Import registers files in
+place. Later metadata edits and **Use Beets naming** show the exact resulting tag
+and path changes under **Review changes** before **Save changes** applies them.
+
+Library Import supports nested album folders such as `Artist/Studio Albums/Album`. Numbered `CD1` or `Disc 1` subfolders stay together as one album, and existing files stay in place.
 
 The header's **Activity** monitor shows active and recent work from any page. Scans
 and refreshes report their current stage and measured counts; an unknown file total

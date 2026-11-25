@@ -604,3 +604,65 @@ def test_copy_import_replaces_stale_single_artist_lists(app,tmp_path):
     imported=library.get_item(result['items'][0]['beets_item_id'])
     assert imported.artists==['Canonical'] and imported.albumartists==['Canonical']
     assert source.read_bytes()==before
+
+
+@pytest.mark.parametrize("has_credits", [True, False])
+def test_refresh_upgrades_legacy_credit_snapshot_once_without_invalidating_review(app, tmp_path, monkeypatch, has_credits):
+    import beets_mvp
+
+    path = tmp_path / "inbox" / "Existing" / "Song.wav"
+    tagged_inbox_wav(path, artist="Fixture Artist", album="Existing")
+    tags = MediaFile(path)
+    if has_credits:
+        tags.albumartists = ["Fixture Artist"]
+        tags.save()
+    original_bytes = path.read_bytes()
+    client = app.test_client()
+    album = client.get("/api/inbox/reviews").json["albums"][0]
+
+    def provider(query, *, limit):
+        return [{**exact_candidate(query), "album_artist_credits": [{"name": "Fixture Artist"}]}]
+
+    app.config["MUSICBRAINZ_PROVIDER"] = provider
+    matched = client.post("/api/inbox/candidates", json={"album_id": album["id"]})
+    assert matched.status_code == 201, matched.json
+    candidate = matched.json["album"]["candidates"][0]
+    assert client.patch(f"/api/inbox/albums/{album['id']}", json={
+        "decision": "approved", "candidate_id": candidate["id"],
+    }).status_code == 200
+    with sqlite3.connect(app.config["APP_DB"]) as db:
+        row = db.execute("SELECT inventory.id, reviews.candidates_json FROM library_inventory inventory "
+                         "JOIN adoption_reviews reviews ON reviews.inventory_id=inventory.id "
+                         "JOIN album_review_tracks tracks ON tracks.inventory_id=inventory.id "
+                         "WHERE tracks.album_review_id=?", (album["id"],)).fetchone()
+        snapshot = json.loads(row[1])
+        snapshot[0].pop("albumartists", None)
+        db.execute("UPDATE adoption_reviews SET candidates_json=? WHERE inventory_id=?", (json.dumps(snapshot), row[0]))
+
+    app.config["MUSICBRAINZ_PROVIDER"] = lambda *args, **kwargs: pytest.fail("Upgrade requested provider matching")
+
+    original_reader = beets_mvp._inbox_tag_snapshot
+    reads = []
+    def read_tags(source):
+        reads.append(source)
+        return original_reader(source)
+    monkeypatch.setattr(beets_mvp, "_inbox_tag_snapshot", read_tags)
+    source_id = app.config["INBOXES"][0]["id"]
+    refreshed = client.post(f"/api/inbox/{source_id}/scopes/refresh", json={})
+    assert refreshed.status_code == 200, refreshed.json
+    assert reads == [path]
+    current = client.get("/api/inbox/reviews").json["albums"][0]
+    assert current["id"] == album["id"] and current["decision"] == "approved"
+    assert current["selected_candidate_id"] == candidate["id"]
+    assert current["candidate_status"] == "complete"
+    diff = current["candidates"][0]["proposed_diff"]
+    if has_credits:
+        assert "album_artist_credits" not in diff
+    else:
+        assert diff["album_artist_credits"] == {"from": [], "to": ["Fixture Artist"]}
+    with sqlite3.connect(app.config["APP_DB"]) as db:
+        saved = json.loads(db.execute("SELECT candidates_json FROM adoption_reviews WHERE inventory_id=?", (row[0],)).fetchone()[0])[0]
+    assert saved["albumartists"] == (["Fixture Artist"] if has_credits else [])
+    assert client.post(f"/api/inbox/{source_id}/scopes/refresh", json={}).status_code == 200
+    assert reads == [path]
+    assert path.read_bytes() == original_bytes

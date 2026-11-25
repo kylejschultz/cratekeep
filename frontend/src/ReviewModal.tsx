@@ -100,8 +100,9 @@ function CandidateCard({ album, candidate, chosen, expanded, busy, choose, onExp
   const [artFailed, setArtFailed] = useState(false);
   const comparisonRef = useRef<HTMLDetailsElement>(null);
   const diff = candidate.proposed_diff || {};
-  const albumDiff = Object.entries(diff).filter(([key]) => key !== "tracks");
-  const changeCount = albumDiff.length + (diff.tracks ? 1 : 0);
+  const creditDiff = diff.album_artist_credits;
+  const albumDiff = Object.entries(diff).filter(([key]) => key !== "tracks" && key !== "album_artist_credits");
+  const changeCount = albumDiff.length + (creditDiff ? 1 : 0) + (diff.tracks ? 1 : 0);
   const changedTitles = candidate.track_details?.filter(row => row.local != null && row.proposed != null && row.status !== "unmatched" && row.local !== row.proposed).length;
   const localCount = album.track_count ?? album.file_count ?? album.tracks?.length ?? album.files?.length;
   const onlineCount = candidate.recordings?.length ?? candidate.track_details?.filter(item => item.proposed != null).length;
@@ -125,7 +126,31 @@ function CandidateCard({ album, candidate, chosen, expanded, busy, choose, onExp
   return <article className={`candidate-card${String(chosen) === String(candidate.id) ? " selected" : ""}`}>
     <div className="candidate-heading"><label><input type="radio" name="candidate" checked={String(chosen) === String(candidate.id)} disabled={busy} onChange={() => { choose(candidate.id); if (!expanded) onExpand(); }}/><span className="sr-only">Select {candidate.album || album.album || "candidate"}</span></label><span className="candidate-artwork">{candidate.artwork_url && !artFailed ? <img src={candidate.artwork_url} alt="" onError={() => setArtFailed(true)}/> : <ArtworkPlaceholder/>}</span><button className="candidate-summary" type="button" aria-expanded={expanded} onClick={onExpand}><span className="candidate-title"><strong>{candidate.artist || album.artist || "Unknown"} — {candidate.album || album.album || "Untitled"}</strong><small>{candidate.confidence == null ? "Candidate" : `${formatMatchPercent(candidate.confidence * 100)} match`}{candidate.year ? ` · ${candidate.year}` : ""}</small></span><span className="candidate-change-icons" aria-label={changed.length ? `Changes: ${changed.join(", ")}` : "No album field changes"}>{fields.map(field => <FieldIcon key={field.kind} {...field}/>)}</span><span aria-hidden="true">{expanded ? "⌃" : "⌄"}</span></button></div>
     {expanded && <div className="candidate-expanded">
-      {changeCount > 0 && <section className="review-change-summary" aria-label="Proposed changes"><h3>{changeCount} proposed {changeCount === 1 ? "change" : "changes"}</h3><dl>{albumDiff.map(([key, value]) => <div key={key}><dt><FieldIcon kind={fields.find(field => field.kind === key)?.kind || (key === "country" ? "region" : key === "date" ? "year" : key === "media" || key === "release_type" ? "medium" : "album")} label={key.replaceAll("_", " ")} changed/>{key.replaceAll("_", " ")}</dt><dd><span>{text(value.from, "—")}</span><span aria-hidden="true">→</span><strong>{text(value.to, "—")}</strong></dd></div>)}{diff.tracks && <div className="track-change-link"><dt><FieldIcon kind="track" label="Tracks" changed/>Tracks</dt><dd><button className="text-button" type="button" onClick={() => { if (comparisonRef.current) { comparisonRef.current.open = true; comparisonRef.current.scrollIntoView?.({ block: "nearest" }); comparisonRef.current.querySelector("summary")?.focus(); } }}>{changedTitles ? `${changedTitles} track ${changedTitles === 1 ? "title" : "titles"} changed` : "Review track differences"} — Compare tracks →</button></dd></div>}</dl></section>}
+      <section className="review-change-summary" aria-label="Proposed changes">
+        <h3>{changeCount ? <>{changeCount} proposed {changeCount === 1 ? "change" : "changes"}</> : "No proposed changes"}</h3>
+        <dl>
+          <div role="group" aria-label="Artist comparison">
+            <dt><FieldIcon kind="artist" label="Artist" changed={Boolean(diff.artist)}/>Artist</dt>
+            <dd>
+              <span>{text(diff.artist?.from ?? album.artist, "—")}</span>
+              <span aria-hidden="true">→</span>
+              <strong>{text(diff.artist?.to ?? (candidate.artist || album.artist), "—")}</strong>
+            </dd>
+          </div>
+          {albumDiff.filter(([key]) => key !== "artist").map(([key, value]) => <div key={key}><dt><FieldIcon kind={fields.find(field => field.kind === key)?.kind || (key === "country" ? "region" : key === "date" ? "year" : key === "media" || key === "release_type" ? "medium" : "album")} label={key.replaceAll("_", " ")} changed/>{key.replaceAll("_", " ")}</dt><dd><span>{text(value.from, "—")}</span><span aria-hidden="true">→</span><strong>{text(value.to, "—")}</strong></dd></div>)}{diff.tracks && <div className="track-change-link"><dt><FieldIcon kind="track" label="Tracks" changed/>Tracks</dt><dd><button className="text-button" type="button" onClick={() => { if (comparisonRef.current) { comparisonRef.current.open = true; comparisonRef.current.scrollIntoView?.({ block: "nearest" }); comparisonRef.current.querySelector("summary")?.focus(); } }}>{changedTitles ? `${changedTitles} track ${changedTitles === 1 ? "title" : "titles"} changed` : "Review track differences"} — Compare tracks →</button></dd></div>}</dl>
+        {creditDiff && <details className="metadata-comparison">
+          <summary>Album artist credits</summary>
+          <p className="muted">Separate names used to list the album under each credited artist.</p>
+          <dl><div>
+            <dt><FieldIcon kind="artist" label="Album artist credits" changed/>Album artist credits</dt>
+            <dd>
+              <span>{text(creditDiff.from, "No separate credit tag")}</span>
+              <span aria-hidden="true"> → </span>
+              <strong>{text(creditDiff.to, "No separate credit tag")}</strong>
+            </dd>
+          </div></dl>
+        </details>}
+      </section>
       <div className="review-track-coverage"><div>On disk / MusicBrainz<strong>{trackTotals}</strong></div><div>Track matches<strong>{trackMatches}</strong></div></div>
       <details className="release-metadata"><summary>Release metadata and ID</summary>{candidate.provider_id && <p><code>{candidate.provider_id}</code></p>}<div className="candidate-facts">
       <Fact kind="artist" label="Artist" value={candidate.artist} changed={Boolean(diff.artist)}/>
