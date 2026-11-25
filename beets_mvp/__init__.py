@@ -42,7 +42,7 @@ from PIL import Image as PillowImage, UnidentifiedImageError
 from .musicbrainz import MusicBrainzClient, ProviderError, search_releases
 from .matching import score_release
 from .inbox_discovery import DISCOVERY_MODES, InboxDiscovery, scan_completed
-from . import locations
+from . import locations, path_planner
 from .activity import report as report_progress, observe, record_inbox_scan
 from . import match_diagnostics
 from .duplicates import duplicate_matches
@@ -783,10 +783,11 @@ def create_app(test_config: dict | None = None) -> Flask:
             source = str(locations.source_directory(root, items, manual).relative_to(root))
         except ValueError as exc:
             error = str(exc)
-        library = _library(app)
-        proposed = [{"item_id": item.id,
-                     "to": str(Path(os.fsdecode(item.destination(basedir=library.directory, path_formats=library.path_formats))).relative_to(root))}
-                    for item in items]
+        try:
+            proposed = [{"item_id": item.id, "to": str(target.relative_to(root))}
+                        for item, target in zip(items, path_planner.destinations(app, items))]
+        except ValueError as exc:
+            return jsonify(error=str(exc), code="beets_path_invalid"), 400
         return jsonify(directory=manual, source_directory=source, manual_error=error, beets_paths=proposed)
 
     @app.route("/api/library/albums/<int:album_id>/metadata/<action>", methods=["POST"])
@@ -1793,8 +1794,9 @@ def _apply_settings(app: Flask, settings: dict[str, str]) -> None:
         # before loading this installation's persisted default or custom path
         # formats rather than retaining stale formats from another app.
         beets_config.clear()
-        beets_config.set_file(app.config["BEETS_CONFIG"])
         beets_config.read(user=False, defaults=True)
+        beets_config.set_file(app.config["BEETS_CONFIG"])
+        beets_config.read(user=False, defaults=False)
 
 
 def _validated_library_root(app: Flask) -> Path:
@@ -3280,9 +3282,9 @@ def _managed_metadata_destinations(app, snapshots, album, *, location=None):
         planned.add(key)
         return True
 
-    for item, original, old in snapshots:
+    beets_paths = path_planner.destinations(app, [item for item, _, _ in snapshots], album=album)
+    for (item, original, old), beets_target in zip(snapshots, beets_paths):
         source = Path(old)
-        beets_target = Path(os.fsdecode(item.destination(basedir=library.directory, path_formats=library.path_formats))).absolute()
         target = beets_target
         if manual:
             if location["base"] not in source.parents:
@@ -4878,8 +4880,9 @@ def _album_query(app: Flask, album: sqlite3.Row) -> dict:
             if item.get("mb_releasegroupid"):
                 release_group_ids.append(str(item.get("mb_releasegroupid")).lower())
             for field, values in (("albumtype", release_types), ("media", media_types), ("country", countries)):
-                if item.get(field):
-                    values.append(str(item.get(field)))
+                value = "; ".join(item.get("albumtypes")) if field == "albumtype" and item.get("albumtypes") else item.get(field)
+                if value:
+                    values.append(str(value))
             if _item_genre(item):
                 genres.append(_item_genre(item))
             if item.get("albumartists"):
@@ -5027,6 +5030,9 @@ def _candidate_diff(query: dict, candidate: dict) -> dict:
     genre = _candidate_genre(candidate)
     if genre and _genre_presentation_key(genre) != _genre_presentation_key(query.get("genre")):
         proposed["genre"] = {"from": query.get("genre"), "to": genre}
+    release_type = candidate.get("release_type")
+    if release_type and _metadata_key(release_type) != _metadata_key(query.get("release_type")):
+        proposed["release_type"] = {"from": query.get("release_type"), "to": release_type}
     count = candidate.get("track_count")
     if isinstance(count, int) and count != len(query["tracks"]):
         proposed["track_count"] = {"from": len(query["tracks"]), "to": count}
@@ -5777,16 +5783,9 @@ def _inbox_destination_preflight(
     task.align_album_level_fields()
     destinations = []
     seen = set()
-    for row, item in zip(rows, planned_items):
-        # Destination formatting needs a Library for configured path formats
-        # and replacements, but this synthetic ID is never stored. Registering
-        # an Inbox path before Beets moves it would violate source isolation.
-        item._db = library
-        item.id = -1
-        item.album_id = -1
-        destination = Path(os.fsdecode(item.destination(
-            basedir=library.directory, path_formats=library.path_formats
-        ))).resolve()
+    projected_paths = path_planner.destinations(app, planned_items, importing=True)
+    for row, projected_path in zip(rows, projected_paths):
+        destination = projected_path.resolve()
         if destination == library_root or library_root not in destination.parents:
             raise LibraryImportExecutionError(
                 f"Beets proposed a destination outside the managed library for {row['relative_path']}.",
@@ -7119,7 +7118,9 @@ def _candidate_item_values(candidate: dict, detail: dict | None) -> dict:
     if candidate.get("release_group_id"):
         values["mb_releasegroupid"] = str(candidate["release_group_id"])
     if candidate.get("release_type"):
-        values["albumtype"] = str(candidate["release_type"])
+        values["albumtype"] = str(candidate["release_type"]).split(";")[0].strip()
+    if isinstance(candidate.get("release_types"), list) and candidate["release_types"]:
+        values["albumtypes"] = [str(value).lower() for value in candidate["release_types"]]
     if candidate.get("country"):
         values["country"] = str(candidate["country"])
     media = candidate.get("media") if isinstance(candidate.get("media"), list) else []
