@@ -34,3 +34,8 @@ collisions, duplicate-album disambiguation and unchanged media/catalog on previe
 Run the existing metadata/import suites and full backend gates, then validate the
 combined maintenance candidate in its production container. Native Unraid and real
 MusicBrainz acceptance remain part of candidate testing.
+
+As Is imports must also mirror FtInTitle's automatic metadata-only import stage
+before formatting paths. Honor auto on/off; preserve the source files, avoid
+reapplying the stage during ordinary Library edits, and do not run artwork or
+external notification stages during preview.

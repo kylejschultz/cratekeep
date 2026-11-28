@@ -93,6 +93,14 @@ def _plan(payload):
             items = [Item(**{k: v for k, v in row.items() if k not in {"id", "album_id"}})
                      for row in payload["items"]]
             library.add_album(items)
+            # FtInTitle runs as an import stage even for As Is imports. Mirror
+            # its metadata-only transformation before formatting filenames;
+            # other import stages (art fetching, writes) do not belong in preview.
+            for plugin in loaded:
+                if plugin.name == "ftintitle" and plugin.auto:
+                    for item in items:
+                        if plugin.ft_in_title(item, item.get("albumartist") or ""):
+                            item.store()
         else:
             if payload["album"] is not None:
                 row = payload["album"]

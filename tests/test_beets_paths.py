@@ -190,3 +190,27 @@ def test_preview_does_not_dispatch_catalog_change_notifications(tmp_path):
     media = source(app, tmp_path, ['album'])
     assert 'Albums' in preflight(app, media)[0]
     assert not marker.exists() and not list(ck._library(app).items())
+
+
+@pytest.mark.parametrize('auto', [True, False])
+def test_as_is_import_predicts_ftintitle_import_stage(tmp_path, auto):
+    app = make_app(tmp_path)
+    configure(app, plugins=['inline', 'albumtypes', 'ftintitle'])
+    config_path = Path(app.config['BEETS_CONFIG'])
+    document = yaml.safe_load(config_path.read_text())
+    document['ftintitle'] = {'auto': auto, 'drop': False, 'format': 'feat. {0}',
+                            'keep_in_artist': False, 'preserve_album_artist': True}
+    config_path.write_text(yaml.safe_dump(document, sort_keys=False))
+    ck._apply_settings(app, ck._load_settings(app.config['APP_DB']))
+    path = source(app, tmp_path, ['album', 'live'])
+    item = Item.from_path(path); item.artist = 'Fixture Artist feat. Guest'; item.write()
+    before = path.read_bytes()
+    planned = preflight(app, path)
+    title = 'Song feat. Guest' if auto else 'Song'
+    assert Path(planned[0]).name == f'01 {title}.wav'
+    assert path.read_bytes() == before and not list(ck._library(app).items())
+    imported = ck._run_beets_import(app, path.parent)
+    assert imported.returncode == 0, imported.stderr
+    verified = ck._verify_inbox_move(app, [path], planned)
+    saved = ck._library(app).get_item(verified[0]['beets_item_id'])
+    assert saved.title == title and saved.albumartist == 'Fixture Artist'
