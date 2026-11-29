@@ -411,6 +411,9 @@ def _normalize_release(release: dict, *, exact: bool) -> dict:
                       "track_count": source_medium.get("track-count", len(tracks)), "tracks": tracks})
     date = str(release.get("date") or "") or None
     release_group = release.get("release-group") or {}
+    release_types = list(dict.fromkeys(value for value in [
+        release_group.get("primary-type"), *(release_group.get("secondary-types") or []),
+    ] if isinstance(value, str) and value))
     score = release.get("score")
     try:
         search_score = max(0, min(int(score), 100)) if score is not None and not exact else None
@@ -422,7 +425,8 @@ def _normalize_release(release: dict, *, exact: bool) -> dict:
         "album_artist_credits": [{"name": name, "id": artist_id} for name, _, artist_id in credits],
         "release_disambiguation": " ".join(str(release.get("disambiguation") or "").split()),
         "year": date[:4] if date else None, "track_count": release.get("track-count", len(flattened)),
-        "release_type": release_group.get("primary-type"), "country": release.get("country"),
+        "release_type": "; ".join(release_types) or None, "release_types": release_types,
+        "country": release.get("country"),
         "media": media, "tracks": flattened,
         "retrieval": {"search_score": search_score, "source": "musicbrainz-search" if not exact else "release-id"},
     }

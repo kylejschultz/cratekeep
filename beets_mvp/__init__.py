@@ -42,7 +42,7 @@ from PIL import Image as PillowImage, UnidentifiedImageError
 from .musicbrainz import MusicBrainzClient, ProviderError, search_releases
 from .matching import score_release
 from .inbox_discovery import DISCOVERY_MODES, InboxDiscovery, scan_completed
-from . import locations
+from . import locations, path_planner
 from .activity import report as report_progress, observe, record_inbox_scan
 from . import match_diagnostics
 from .duplicates import duplicate_matches
@@ -783,10 +783,11 @@ def create_app(test_config: dict | None = None) -> Flask:
             source = str(locations.source_directory(root, items, manual).relative_to(root))
         except ValueError as exc:
             error = str(exc)
-        library = _library(app)
-        proposed = [{"item_id": item.id,
-                     "to": str(Path(os.fsdecode(item.destination(basedir=library.directory, path_formats=library.path_formats))).relative_to(root))}
-                    for item in items]
+        try:
+            proposed = [{"item_id": item.id, "to": str(target.relative_to(root))}
+                        for item, target in zip(items, path_planner.destinations(app, items))]
+        except ValueError as exc:
+            return jsonify(error=str(exc), code="beets_path_invalid"), 400
         return jsonify(directory=manual, source_directory=source, manual_error=error, beets_paths=proposed)
 
     @app.route("/api/library/albums/<int:album_id>/metadata/<action>", methods=["POST"])
@@ -1793,8 +1794,9 @@ def _apply_settings(app: Flask, settings: dict[str, str]) -> None:
         # before loading this installation's persisted default or custom path
         # formats rather than retaining stale formats from another app.
         beets_config.clear()
-        beets_config.set_file(app.config["BEETS_CONFIG"])
         beets_config.read(user=False, defaults=True)
+        beets_config.set_file(app.config["BEETS_CONFIG"])
+        beets_config.read(user=False, defaults=False)
 
 
 def _validated_library_root(app: Flask) -> Path:
@@ -3280,9 +3282,9 @@ def _managed_metadata_destinations(app, snapshots, album, *, location=None):
         planned.add(key)
         return True
 
-    for item, original, old in snapshots:
+    beets_paths = path_planner.destinations(app, [item for item, _, _ in snapshots], album=album)
+    for (item, original, old), beets_target in zip(snapshots, beets_paths):
         source = Path(old)
-        beets_target = Path(os.fsdecode(item.destination(basedir=library.directory, path_formats=library.path_formats))).absolute()
         target = beets_target
         if manual:
             if location["base"] not in source.parents:
@@ -4080,9 +4082,11 @@ def _scan_folder_scopes(app: Flask, scopes: list[str], *, match_candidates: bool
     albums = []
     changed = [folder for folder in folders if folder["changed"]]
     if successful:
-        affected_album_ids = {album_id for folder in changed for album_id in folder["_affected_album_ids"]}
+        # Reconcile folder identity even when file stats are unchanged so
+        # queues created by older versions upgrade on the first refresh.
+        affected_album_ids = _sync_album_reviews(app, scopes=successful, unmanaged_only=unmanaged_only)
+        affected_album_ids.update(album_id for folder in changed for album_id in folder["_affected_album_ids"])
         if changed:
-            _sync_album_reviews(app, scopes=[folder["folder"] for folder in changed], unmanaged_only=unmanaged_only)
             affected_inventory_ids = [inventory_id for folder in changed
                                       for inventory_id in folder["_affected_inventory_ids"]]
             if affected_inventory_ids:
@@ -4512,10 +4516,27 @@ def _all_library_import_review_items(app: Flask, scopes: list[str] | None = None
         wanted = set(scopes)
         rows = [row for row in rows if _scope_for_relative_path(row["relative_path"]) in wanted]
     library = _library(app)
-    return [
-        _serialize_library_import_review(row, library.get_item(row["beets_item_id"]) if row["beets_item_id"] else None)
-        for row in rows
-    ]
+    items, snapshots = [], []
+    for row in rows:
+        item = library.get_item(row["beets_item_id"]) if row["beets_item_id"] else None
+        candidates = json.loads(row["candidates_json"])
+        if item is None and not any(candidate.get("kind") == "source-tags" for candidate in candidates):
+            # Older inventories did not retain tags for unregistered files.
+            # Cache them once, outside the write transaction. Changed files
+            # discard this snapshot during inventory reconciliation.
+            candidates = [*candidates, _inbox_tag_snapshot(Path(root) / row["relative_path"])]
+            snapshots.append((json.dumps(candidates), row["id"]))
+            row = {**row, "candidates_json": json.dumps(candidates)}
+        serialized = _serialize_library_import_review(row, item)
+        serialized["_source_tags"] = (
+            next(candidate for candidate in candidates if candidate.get("kind") == "source-tags")
+            if item is None else {"albumartist": serialized["artist"], "album": serialized["album"]}
+        )
+        items.append(serialized)
+    if snapshots:
+        with _connect(app.config["APP_DB"]) as db:
+            db.executemany("UPDATE adoption_reviews SET candidates_json=? WHERE inventory_id=?", snapshots)
+    return items
 
 
 def _prune_managed_adoption_tracks(app: Flask, scopes: list[str]) -> None:
@@ -4549,83 +4570,126 @@ def _prune_managed_adoption_tracks(app: Flask, scopes: list[str]) -> None:
         )
 
 
-def _sync_album_reviews(app: Flask, scopes: list[str] | None = None, *, unmanaged_only: bool = False) -> None:
-    """Persist stable album groups without touching media or the beets database."""
+def _sync_album_reviews(app: Flask, scopes: list[str] | None = None, *, unmanaged_only: bool = False) -> set[int]:
+    """Group exact album folders, retaining unchanged reviews and completed work."""
     root = str(Path(app.config["LIBRARY_PATH"]).resolve())
-    groups: dict[tuple[str, str, str], dict] = {}
+    groups = {}
     for item in _all_library_import_review_items(app, scopes):
         if unmanaged_only and item["status"] == "tracked":
             continue
-        artist = _normalize_metadata(item["artist"]) or "Unknown artist"
-        album = _normalize_metadata(item["album"]) or "Unknown album"
-        # Folder scope is part of workflow identity. Identical tags in sibling
-        # top-level folders must never make selecting one folder operate on the
-        # other's files. Multi-disc subfolders inside one top-level scope still
-        # remain one matching/import unit.
-        scope_key = _scope_for_relative_path(item["path"])
-        group = groups.setdefault(
-            (scope_key, _metadata_key(artist), _metadata_key(album)),
-            {"artist": artist, "album": album, "items": []},
-        )
-        group["items"].append(item)
+        folder = _inbox_album_folder(item["path"])
+        if folder is not None:
+            scope = _scope_for_relative_path(item["path"])
+            key = (f"{scope.casefold()}\x1ffolder:{folder}", "")
+            groups.setdefault(key, {"folder": folder, "items": []})["items"].append(item)
+        else:
+            artist = _normalize_metadata(item["artist"]) or "Unknown artist"
+            album = _normalize_metadata(item["album"]) or "Unknown album"
+            key = (f".\x1f{_metadata_key(artist)}", _metadata_key(album))
+            groups.setdefault(key, {"artist": artist, "album": album, "items": []})["items"].append(item)
+    for group in groups.values():
+        if "folder" in group:
+            folder = group["folder"]
+            fallback_artist = Path(folder).parts[0] if len(Path(folder).parts) > 1 else "Unknown artist"
+            rows = [{"candidates_json": json.dumps([item["_source_tags"]])} for item in group["items"]]
+            group["artist"], group["album"] = _inbox_folder_metadata(folder, rows, fallback_artist=fallback_artist)
     now = _now()
+    changed = set()
     with _connect(app.config["APP_DB"]) as db:
         _migrate_legacy_album_scope_keys(db, root, now)
-        exceptions = {
-            row["inventory_id"]: row["exception_state"]
-            for row in db.execute(
-                """SELECT tracks.inventory_id, tracks.exception_state
-                     FROM album_review_tracks AS tracks
-                     JOIN album_reviews AS albums ON albums.id = tracks.album_review_id
-                    WHERE albums.root_path = ? AND tracks.exception_state IS NOT NULL""", (root,)
-            )
-        }
-        if scopes is None:
-            db.execute(
-                """DELETE FROM album_review_tracks
-                     WHERE album_review_id IN (
-                       SELECT id FROM album_reviews WHERE root_path = ? AND execution_status != 'complete'
-                     )""",
-                (root,),
-            )
-        else:
-            wanted = set(scopes)
-            scoped_track_links = [
-                (row["album_review_id"], row["inventory_id"]) for row in db.execute(
-                    """SELECT tracks.album_review_id, tracks.inventory_id, inventory.relative_path
-                         FROM album_review_tracks AS tracks
-                         JOIN album_reviews AS albums ON albums.id = tracks.album_review_id
-                         JOIN library_inventory AS inventory ON inventory.id = tracks.inventory_id
-                        WHERE albums.root_path = ? AND albums.execution_status != 'complete'
-                        ORDER BY tracks.album_review_id""", (root,),
-                ).fetchall()
-                if _scope_for_relative_path(row["relative_path"]) in wanted
-            ]
-            if scoped_track_links:
-                # A legacy or interrupted migration can leave one album row
-                # linked across sibling scopes. Never remove the unrequested
-                # scope's track link while reconciling this scope.
-                db.executemany(
-                    "DELETE FROM album_review_tracks WHERE album_review_id = ? AND inventory_id = ?",
-                    scoped_track_links,
-                )
-        for (scope_key, metadata_artist_key, album_key), group in groups.items():
-            artist_key = f"{scope_key.casefold()}\x1f{metadata_artist_key}"
+        prior_albums = {row["id"]: row for row in db.execute(
+            "SELECT id,artist,album,execution_status FROM album_reviews WHERE root_path=? AND source_kind='library'",
+            (root,),
+        )}
+        prior_members, exceptions, scoped_links = {}, {}, []
+        wanted = set(scopes) if scopes is not None else None
+        for row in db.execute(
+            """SELECT tracks.album_review_id, tracks.inventory_id, tracks.exception_state, inventory.relative_path
+                 FROM album_review_tracks AS tracks
+                 JOIN album_reviews AS albums ON albums.id=tracks.album_review_id
+                 JOIN library_inventory AS inventory ON inventory.id=tracks.inventory_id
+                WHERE albums.root_path=? AND albums.source_kind='library'""", (root,),
+        ):
+            identity = row["album_review_id"]
+            prior_members.setdefault(identity, set()).add(row["inventory_id"])
+            exceptions[row["inventory_id"]] = row["exception_state"]
+            if prior_albums[identity]["execution_status"] != "complete" and (
+                wanted is None or _scope_for_relative_path(row["relative_path"]) in wanted
+            ):
+                scoped_links.append((identity, row["inventory_id"]))
+        protected = {member for identity, members in prior_members.items()
+                     if prior_albums[identity]["execution_status"] == "complete" for member in members}
+        db.executemany("DELETE FROM album_review_tracks WHERE album_review_id=? AND inventory_id=?", scoped_links)
+        # Index membership once so a refresh remains linear in the queue size.
+        compatible = {}
+        for identity, members in prior_members.items():
+            old = prior_albums[identity]
+            if old["execution_status"] != "complete":
+                key = (frozenset(members), _metadata_key(old["artist"]), _metadata_key(old["album"]))
+                compatible.setdefault(key, []).append(identity)
+        touched = {identity for identity, _ in scoped_links}
+        for (artist_key, album_key), group in groups.items():
+            items = [item for item in group["items"] if item["id"] not in protected]
+            if not items:
+                continue
+            members = {item["id"] for item in items}
+            previous = db.execute(
+                "SELECT id,execution_status FROM album_reviews WHERE root_path=? AND artist_key=? AND album_key=?",
+                (root, artist_key, album_key),
+            ).fetchone()
+            # A later arrival in an already adopted album gets a new review;
+            # the completed review and its track membership remain immutable.
+            while previous is not None and previous["execution_status"] == "complete":
+                artist_key += f"\x1fafter:{previous['id']}"
+                previous = db.execute(
+                    "SELECT id,execution_status FROM album_reviews WHERE root_path=? AND artist_key=? AND album_key=?",
+                    (root, artist_key, album_key),
+                ).fetchone()
+            if previous is None:
+                matches = compatible.get((frozenset(members), _metadata_key(group["artist"]),
+                                          _metadata_key(group["album"])), [])
+                if len(matches) == 1:
+                    db.execute("UPDATE album_reviews SET artist_key=?,album_key=? WHERE id=?",
+                               (artist_key, album_key, matches[0]))
             db.execute(
                 """INSERT INTO album_reviews(root_path, artist_key, album_key, artist, album, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(root_path, artist_key, album_key) DO UPDATE SET
-                     artist = excluded.artist, album = excluded.album""",
+                     artist=excluded.artist, album=excluded.album""",
                 (root, artist_key, album_key, group["artist"], group["album"], now),
             )
             album_id = db.execute(
-                "SELECT id FROM album_reviews WHERE root_path = ? AND artist_key = ? AND album_key = ?",
+                "SELECT id FROM album_reviews WHERE root_path=? AND artist_key=? AND album_key=?",
                 (root, artist_key, album_key),
             ).fetchone()["id"]
+            touched.add(album_id)
             db.executemany(
                 "INSERT INTO album_review_tracks(album_review_id, inventory_id, exception_state) VALUES (?, ?, ?)",
-                [(album_id, item["id"], exceptions.get(item["id"])) for item in group["items"]],
+                [(album_id, item["id"], exceptions.get(item["id"])) for item in items],
             )
+            if album_id not in prior_albums:
+                changed.add(album_id)
+            elif (_metadata_key(prior_albums[album_id]["artist"]) != _metadata_key(group["artist"])
+                  or _metadata_key(prior_albums[album_id]["album"]) != _metadata_key(group["album"])):
+                changed.add(album_id)
+        current_members = {}
+        for row in db.execute(
+            """SELECT tracks.album_review_id,tracks.inventory_id FROM album_review_tracks AS tracks
+                 JOIN album_reviews AS albums ON albums.id=tracks.album_review_id
+                WHERE albums.root_path=? AND albums.source_kind='library'""", (root,),
+        ):
+            current_members.setdefault(row["album_review_id"], set()).add(row["inventory_id"])
+        changed.update(identity for identity in touched
+                       if prior_members.get(identity, set()) != current_members.get(identity, set()))
+        db.executemany(
+            """UPDATE album_reviews SET state='pending', selected_candidate_id=NULL, duplicate_action=NULL,
+                      candidate_status='stale', candidate_error='Album grouping changed; match and review again.',
+                      execution_status='not-run', execution_error='', last_execution_job_id=NULL,
+                      executed_at=NULL, updated_at=?
+                WHERE id=? AND execution_status!='complete'""",
+            [(now, identity) for identity in changed if identity in prior_albums],
+        )
+    return changed
 
 
 def _migrate_legacy_album_scope_keys(db: sqlite3.Connection, root: str, now: str) -> None:
@@ -4816,8 +4880,9 @@ def _album_query(app: Flask, album: sqlite3.Row) -> dict:
             if item.get("mb_releasegroupid"):
                 release_group_ids.append(str(item.get("mb_releasegroupid")).lower())
             for field, values in (("albumtype", release_types), ("media", media_types), ("country", countries)):
-                if item.get(field):
-                    values.append(str(item.get(field)))
+                value = "; ".join(item.get("albumtypes")) if field == "albumtype" and item.get("albumtypes") else item.get(field)
+                if value:
+                    values.append(str(value))
             if _item_genre(item):
                 genres.append(_item_genre(item))
             if item.get("albumartists"):
@@ -4965,6 +5030,9 @@ def _candidate_diff(query: dict, candidate: dict) -> dict:
     genre = _candidate_genre(candidate)
     if genre and _genre_presentation_key(genre) != _genre_presentation_key(query.get("genre")):
         proposed["genre"] = {"from": query.get("genre"), "to": genre}
+    release_type = candidate.get("release_type")
+    if release_type and _metadata_key(release_type) != _metadata_key(query.get("release_type")):
+        proposed["release_type"] = {"from": query.get("release_type"), "to": release_type}
     count = candidate.get("track_count")
     if isinstance(count, int) and count != len(query["tracks"]):
         proposed["track_count"] = {"from": len(query["tracks"]), "to": count}
@@ -5715,16 +5783,9 @@ def _inbox_destination_preflight(
     task.align_album_level_fields()
     destinations = []
     seen = set()
-    for row, item in zip(rows, planned_items):
-        # Destination formatting needs a Library for configured path formats
-        # and replacements, but this synthetic ID is never stored. Registering
-        # an Inbox path before Beets moves it would violate source isolation.
-        item._db = library
-        item.id = -1
-        item.album_id = -1
-        destination = Path(os.fsdecode(item.destination(
-            basedir=library.directory, path_formats=library.path_formats
-        ))).resolve()
+    projected_paths = path_planner.destinations(app, planned_items, importing=True)
+    for row, projected_path in zip(rows, projected_paths):
+        destination = projected_path.resolve()
         if destination == library_root or library_root not in destination.parents:
             raise LibraryImportExecutionError(
                 f"Beets proposed a destination outside the managed library for {row['relative_path']}.",
@@ -7057,7 +7118,9 @@ def _candidate_item_values(candidate: dict, detail: dict | None) -> dict:
     if candidate.get("release_group_id"):
         values["mb_releasegroupid"] = str(candidate["release_group_id"])
     if candidate.get("release_type"):
-        values["albumtype"] = str(candidate["release_type"])
+        values["albumtype"] = str(candidate["release_type"]).split(";")[0].strip()
+    if isinstance(candidate.get("release_types"), list) and candidate["release_types"]:
+        values["albumtypes"] = [str(value).lower() for value in candidate["release_types"]]
     if candidate.get("country"):
         values["country"] = str(candidate["country"])
     media = candidate.get("media") if isinstance(candidate.get("media"), list) else []
@@ -7237,8 +7300,15 @@ def _serialize_library_import_review(row: sqlite3.Row, item=None) -> dict:
     candidates = json.loads(row["candidates_json"])
     path = Path(row["relative_path"])
     parts = path.parts
+    folder = _inbox_album_folder(row["relative_path"])
     fallback_artist = parts[0] if len(parts) >= 3 else "Unknown artist"
-    fallback_album = parts[1] if len(parts) >= 3 else (parts[0] if len(parts) == 2 else "Unknown album")
+    fallback_album = Path(folder).name if folder is not None else "Unknown album"
+    if item is None:
+        item = next((candidate for candidate in candidates if candidate.get("kind") == "source-tags"), None)
+    # Source snapshots are inventory evidence, not public match suggestions.
+    candidates = [candidate for candidate in candidates if candidate.get("kind") != "source-tags"]
+    if not candidates:
+        candidates = [{"kind": "needs-review", "match": None}]
     return {
         "id": row["id"],
         "path": row["relative_path"],
@@ -7311,7 +7381,9 @@ def _inbox_tag_snapshot(path: Path) -> dict:
         item = Item.from_path(path)
     except Exception:
         item = None
-    values = {"kind": "source-tags"}
+    # An explicit empty list distinguishes a current snapshot from an older
+    # snapshot that never read album artist credits.
+    values = {"kind": "source-tags", "albumartists": []}
     if item is not None:
         for field in (
             "title", "artist", "album", "albumartist", "albumartists", "genre", "year", "month", "day",
@@ -7611,8 +7683,13 @@ def _scan_inbox_inventory_locked(
         unchanged = bool(old and signature == (
             old["size_bytes"], old["mtime_ns"], old["device"], old["inode"]
         ))
-        snapshots[relative] = (unchanged, old["candidates_json"] if unchanged
-                               else json.dumps([_inbox_tag_snapshot(path)]))
+        snapshot_json = old["candidates_json"] if unchanged else "[]"
+        cached_snapshot = next(iter(json.loads(snapshot_json)), {})
+        if "albumartists" not in cached_snapshot:
+            # Enrich legacy metadata without invalidating an unchanged file's
+            # match decision or reporting it as a new arrival.
+            snapshot_json = json.dumps([_inbox_tag_snapshot(path)])
+        snapshots[relative] = (unchanged, snapshot_json)
 
     total_bytes = 0
     added_ids = []
@@ -7700,7 +7777,7 @@ def _inbox_album_folder(relative: str) -> str | None:
     return parent.as_posix()
 
 
-def _inbox_folder_metadata(folder: str, rows: list) -> tuple[str, str]:
+def _inbox_folder_metadata(folder: str, rows: list, *, fallback_artist: str | None = None) -> tuple[str, str]:
     snapshots = [next(iter(json.loads(row["candidates_json"])), {}) for row in rows]
 
     def consensus(values, fallback):
@@ -7715,7 +7792,7 @@ def _inbox_folder_metadata(folder: str, rows: list) -> tuple[str, str]:
         ranked = counts.most_common()
         return names[ranked[0][0]] if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]) else fallback
 
-    parent_artist = Path(folder).parent.name or "Unknown artist"
+    parent_artist = fallback_artist or Path(folder).parent.name or "Unknown artist"
     album_artists = [snapshot.get("albumartist") for snapshot in snapshots if snapshot.get("albumartist")]
     artist = consensus(album_artists or [snapshot.get("artist") for snapshot in snapshots], parent_artist)
     album = consensus([snapshot.get("album") for snapshot in snapshots], Path(folder).name)

@@ -4,13 +4,16 @@ import time
 from test_app import make_app
 
 
-def wait(client, job_id):
-    for _ in range(150):
+def wait(client, job_id, timeout=15):
+    # Completion can include several real Beets subprocesses. Responsiveness
+    # is asserted separately; do not confuse a slow runner with a stuck job.
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         job = client.get('/api/activity/' + job_id).json
         if job['status'] not in {'queued', 'running', 'waiting', 'stopping'}:
             return job
         time.sleep(.02)
-    raise AssertionError('Activity did not finish')
+    raise AssertionError(f'Activity did not finish within {timeout} seconds')
 
 
 def submit(client, steps, request_id='fixture-request-1', mode='operation'):
