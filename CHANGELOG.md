@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1](https://github.com/kylejschultz/cratekeep/compare/v1.1.0...v1.1.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* correct nested library imports and Beets path handling ([#39](https://github.com/kylejschultz/cratekeep/issues/39)) ([0a922d1](https://github.com/kylejschultz/cratekeep/commit/0a922d1a6e84a6e1234113736998e874b2331c0f))
+* show collaborative albums under each album artist ([#35](https://github.com/kylejschultz/cratekeep/issues/35)) ([8a8cac5](https://github.com/kylejschultz/cratekeep/commit/8a8cac5dac7fef2d591e499522396c6f2910d76b))
+
 ## [1.1.0](https://github.com/kylejschultz/cratekeep/compare/v1.0.1...v1.1.0) (2026-11-06)
 
 
