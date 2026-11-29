@@ -153,6 +153,7 @@ def deterministic_musicbrainz_provider(query: dict, *, limit: int) -> list[dict]
         }]
     if release_id == "123e4567-e89b-42d3-a456-426614174002":
         candidate["genre"] = "electronic"
+        candidate["album_artist_credits"] = [{"name": query["artist"]}]
         candidate["genre_evidence"] = {
             "source": "musicbrainz-release-group-genres",
             "rule": "top positive canonical genre has at least 2 votes and strictly exceeds runner-up",

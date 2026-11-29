@@ -377,7 +377,8 @@ def _request_json(url: str, timeout: int) -> dict:
 
 
 def _normalize_release(release: dict, *, exact: bool) -> dict:
-    artist = _artist_credit_text(release.get("artist-credit"))
+    credits = _artist_credit_parts(release.get("artist-credit"))
+    artist = "".join(name + joinphrase for name, joinphrase, _ in credits).strip()
     media = []
     flattened = []
     for medium_index, source_medium in enumerate(release.get("media") or [], 1):
@@ -410,6 +411,9 @@ def _normalize_release(release: dict, *, exact: bool) -> dict:
                       "track_count": source_medium.get("track-count", len(tracks)), "tracks": tracks})
     date = str(release.get("date") or "") or None
     release_group = release.get("release-group") or {}
+    release_types = list(dict.fromkeys(value for value in [
+        release_group.get("primary-type"), *(release_group.get("secondary-types") or []),
+    ] if isinstance(value, str) and value))
     score = release.get("score")
     try:
         search_score = max(0, min(int(score), 100)) if score is not None and not exact else None
@@ -418,31 +422,39 @@ def _normalize_release(release: dict, *, exact: bool) -> dict:
     return {
         "provider_id": release.get("id", ""), "release_group_id": release_group.get("id"),
         "artist": artist, "album": release.get("title", ""), "date": date,
+        "album_artist_credits": [{"name": name, "id": artist_id} for name, _, artist_id in credits],
         "release_disambiguation": " ".join(str(release.get("disambiguation") or "").split()),
         "year": date[:4] if date else None, "track_count": release.get("track-count", len(flattened)),
-        "release_type": release_group.get("primary-type"), "country": release.get("country"),
+        "release_type": "; ".join(release_types) or None, "release_types": release_types,
+        "country": release.get("country"),
         "media": media, "tracks": flattened,
         "retrieval": {"search_score": search_score, "source": "musicbrainz-search" if not exact else "release-id"},
     }
 
 
-def _artist_credit_text(credit: object) -> str:
-    """Join a MusicBrainz artist-credit without inventing malformed parts."""
+def _artist_credit_parts(credit: object) -> list[tuple[str, str, str]]:
     if not isinstance(credit, list):
-        return ""
+        return []
     pieces = []
     for part in credit:
         if not isinstance(part, dict):
-            return ""
+            return []
+        artist = part.get("artist")
+        artist = artist if isinstance(artist, dict) else {}
         name = part.get("name")
         if not isinstance(name, str) or not name.strip():
-            artist = part.get("artist")
-            name = artist.get("name") if isinstance(artist, dict) else ""
+            name = artist.get("name")
         if not isinstance(name, str) or not name.strip():
-            return ""
+            return []
         joinphrase = part.get("joinphrase")
-        pieces.append(name.strip() + (joinphrase if isinstance(joinphrase, str) else ""))
-    return "".join(pieces).strip()
+        artist_id = artist.get("id")
+        pieces.append((name.strip(), joinphrase if isinstance(joinphrase, str) else "",
+                       artist_id if isinstance(artist_id, str) else ""))
+    return pieces
+
+
+def _artist_credit_text(credit: object) -> str:
+    return "".join(name + joinphrase for name, joinphrase, _ in _artist_credit_parts(credit)).strip()
 
 
 def _genre_evidence(genres: object) -> dict:
