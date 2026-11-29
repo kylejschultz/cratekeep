@@ -4,7 +4,6 @@ Issue: https://github.com/kylejschultz/cratekeep/issues/36
 
 Library Import must discover album directories at arbitrary depth, including
 `Artist/Studio Albums/Album/Track`, without treating organizational folders as albums.
-This is a local candidate for the next version; no release or deployment is implied.
 
 ## Acceptance
 
@@ -24,6 +23,6 @@ This is a local candidate for the next version; no release or deployment is impl
 ## Validation
 
 Regression coverage: `tests/test_nested_library_import.py`, existing folder/adoption
-tests, complete backend suite and frontend gates. Package an isolated linux/amd64
-candidate for Unraid testing, with source SHA, checksum, and load instructions.
-Kyle verifies the real-library interaction using an unimported artist or copies.
+tests, complete backend suite and frontend gates. Validate the production
+linux/amd64 image with disposable albums on Unraid, including live MusicBrainz
+matching and an in-place import that leaves sibling albums untouched.
